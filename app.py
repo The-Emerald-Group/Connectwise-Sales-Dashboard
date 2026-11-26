@@ -32,13 +32,22 @@ DATA_DIR = "/data"
 DATA_FILE = os.path.join(DATA_DIR, "sales_data.json")
 TEMP_DATA_FILE = os.path.join(DATA_DIR, "sales_data.tmp.json")
 
+# Bump this when the on-disk store needs a one-shot full re-harvest after a
+# code change (e.g. fixing a cursor bug that left a hole in historical data).
+STORE_SCHEMA_VERSION = 2
+
 # In-Memory Cache
 DATA_STORE = {
     "opportunities": {},
     "orders": {},
     "activities": {},
-    "last_sync": None
+    "last_sync": None,
+    "force_full_sync": False,
+    "schema_version": 0,
 }
+
+_STORE_LOADED = False
+_HARVEST_WAKE = threading.Event()
 
 def log(msg):
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
@@ -128,6 +137,160 @@ def harvest_query_since(cursor_str):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def max_field_date(records, *fields):
+    best = None
+    for r in records:
+        for f in fields:
+            if f == "_info.lastUpdated":
+                d = parse_cw_date((r.get("_info") or {}).get("lastUpdated"))
+            else:
+                d = parse_cw_date(r.get(f))
+            if d and (best is None or d > best):
+                best = d
+                break
+    return best
+
+
+def persist_store():
+    with open(TEMP_DATA_FILE, "w") as f:
+        json.dump(DATA_STORE, f)
+    os.replace(TEMP_DATA_FILE, DATA_FILE)
+
+
+def load_store_once():
+    global _STORE_LOADED
+    if _STORE_LOADED:
+        return
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r") as f:
+                loaded = json.load(f)
+            DATA_STORE.update(loaded)
+            log(f"Loaded persisted store. Opps: {len(DATA_STORE.get('opportunities') or {})}, "
+                f"Orders: {len(DATA_STORE.get('orders') or {})}, "
+                f"Acts: {len(DATA_STORE.get('activities') or {})}, "
+                f"last_sync={DATA_STORE.get('last_sync')}, "
+                f"schema={DATA_STORE.get('schema_version')}")
+        except Exception as e:
+            log(f"!! Failed to load {DATA_FILE}: {e}")
+
+    # One-shot migration: old cursor logic left middle-of-range holes (May–Sep
+    # style) that max-date gap detection cannot see once recent months refilled.
+    # Force a full SYNC_DAYS_BACK catch-up the first time this build boots.
+    if int(DATA_STORE.get("schema_version") or 0) < STORE_SCHEMA_VERSION:
+        log(f"[migrate] schema {DATA_STORE.get('schema_version')} -> {STORE_SCHEMA_VERSION}: "
+            f"scheduling full {SYNC_DAYS_BACK}-day catch-up to backfill any harvest gaps")
+        DATA_STORE["force_full_sync"] = True
+        DATA_STORE["schema_version"] = STORE_SCHEMA_VERSION
+        try:
+            persist_store()
+        except Exception as e:
+            log(f"[migrate] persist warning: {e}")
+
+    _STORE_LOADED = True
+
+
+def cw_newest_order_dates():
+    """Ask CW for the newest order by orderDate and by lastUpdated (no filter)."""
+    url = f"https://{CW_SITE}/v4_6_release/apis/3.0/sales/orders"
+    headers = get_auth_header()
+    session = get_session()
+    out = {"orderDate": None, "lastUpdated": None, "id": None}
+
+    def first(order_by):
+        r = session.get(url, headers=headers, params={"orderBy": order_by, "pageSize": 1}, timeout=60)
+        r.raise_for_status()
+        rows = r.json()
+        return rows[0] if rows else None
+
+    by_date = first("orderDate desc")
+    by_upd = first("_info/lastUpdated desc")
+    if by_date:
+        out["orderDate"] = by_date.get("orderDate")
+        out["id"] = by_date.get("id")
+    if by_upd:
+        out["lastUpdated"] = (by_upd.get("_info") or {}).get("lastUpdated")
+        if not out["id"]:
+            out["id"] = by_upd.get("id")
+    return out
+
+
+def decide_query_since():
+    """Pick the CW lastUpdated window for this harvest cycle.
+
+    Returns (query_since_str, reason). Forces a SYNC_DAYS_BACK catch-up when:
+    - force_full_sync is set (manual /api/resync)
+    - store has no last_sync yet
+    - store's newest orderDate lags CW's newest by more than 2 days
+      (the May–Sep gap class of bug: cursor advanced while months were skipped)
+    """
+    historical = (datetime.now(timezone.utc) - timedelta(days=SYNC_DAYS_BACK)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if DATA_STORE.get("force_full_sync") or not DATA_STORE.get("last_sync"):
+        return historical, "full historical catch-up"
+
+    cursor = DATA_STORE.get("last_sync")
+    query_since = harvest_query_since(cursor)
+
+    try:
+        cw_newest = cw_newest_order_dates()
+        store_max_od = max_field_date(DATA_STORE["orders"].values(), "orderDate")
+        cw_max_od = parse_cw_date(cw_newest.get("orderDate"))
+        if store_max_od and cw_max_od:
+            lag_days = (cw_max_od.date() - store_max_od.date()).days
+            if lag_days > 2:
+                log(f"[gap] store max orderDate={store_max_od.date()} lags CW={cw_max_od.date()} by {lag_days}d — forcing catch-up")
+                # Pull from just before the store's newest order so we fill the hole
+                # without always re-pulling the entire SYNC_DAYS_BACK window.
+                catch_from = (store_max_od - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                # Also never ask for less history than SYNC_DAYS_BACK on a detected gap
+                # if the store looks badly incomplete (lag > 14 days).
+                if lag_days > 14:
+                    return historical, f"gap catch-up ({lag_days}d behind CW, full {SYNC_DAYS_BACK}d)"
+                return catch_from, f"gap catch-up ({lag_days}d behind CW)"
+        elif not store_max_od and cw_max_od:
+            return historical, "empty store order dates — full catch-up"
+    except Exception as e:
+        log(f"[gap] CW newest-order probe failed (continuing incremental): {e}")
+
+    return query_since, f"incremental (cursor {cursor}, overlap {SYNC_OVERLAP_MINUTES}m)"
+
+
+def advance_last_sync(fetched_batches):
+    """Advance the sync cursor from record lastUpdated values, not wall clock.
+
+    Advancing to datetime.now() after an empty/partial fetch is what created the
+    May–Sep hole: the cursor leapt past records CW had not yet returned."""
+    best = None
+    for batch in fetched_batches:
+        for r in batch:
+            d = parse_cw_date((r.get("_info") or {}).get("lastUpdated"))
+            if d and (best is None or d > best):
+                best = d
+
+    prev = parse_cw_date(DATA_STORE.get("last_sync"))
+    now = datetime.now(timezone.utc)
+    # Never stamp the cursor later than now minus overlap — leaves a cushion for
+    # CW indexing lag / clock skew on the next cycle.
+    ceiling = now - timedelta(minutes=max(SYNC_OVERLAP_MINUTES, 5))
+
+    if best is None:
+        # Nothing fetched — creep toward the ceiling so quiet tenants still
+        # progress, but never stamp the cursor at wall-clock "now".
+        if prev and prev > ceiling:
+            return ceiling.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if prev:
+            return prev.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return ceiling.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if prev and prev > best:
+        best = prev
+    if best > ceiling:
+        best = ceiling
+    return best.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _log_store_diagnostics():
     """Dump a one-line summary of date fields & rep fields into the logs so we
     can diagnose 'matched 0 records' issues without needing an HTTP endpoint
@@ -197,60 +360,64 @@ def _log_store_diagnostics():
 # --- BACKGROUND HARVESTER THREAD ---
 def harvest_data():
     global DATA_STORE
-    
-    os.makedirs(DATA_DIR, exist_ok=True)
-    
+
+    load_store_once()
+
     while True:
         try:
-            if not DATA_STORE.get("last_sync") and os.path.exists(DATA_FILE):
-                with open(DATA_FILE, 'r') as f:
-                    DATA_STORE.update(json.load(f))
-                    
-            sync_since = DATA_STORE.get("last_sync")
-            query_since = sync_since
-
-            if not sync_since:
-                query_since = (datetime.now(timezone.utc) - timedelta(days=SYNC_DAYS_BACK)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                log(f"Starting initial historical harvest (Last {SYNC_DAYS_BACK} days). This may take several minutes...")
-            else:
-                query_since = harvest_query_since(sync_since)
-                if query_since != sync_since:
-                    log(f"Harvesting changes since {query_since} (cursor {sync_since}, overlap {SYNC_OVERLAP_MINUTES}m)...")
-                else:
-                    log(f"Harvesting changes since {sync_since}...")
+            query_since, reason = decide_query_since()
+            log(f"Harvesting changes since {query_since} ({reason})...")
 
             opps = cw_get("/sales/opportunities", {"conditions": f"lastUpdated >= [{query_since}]"})
-            for o in opps: DATA_STORE["opportunities"][str(o["id"])] = o
+            for o in opps:
+                DATA_STORE["opportunities"][str(o["id"])] = o
 
             orders = cw_get("/sales/orders", {"conditions": f"lastUpdated >= [{query_since}]"})
             for o in orders:
-                cost = 0.0
-                if o.get("productIds"):
-                    products = cw_get("/procurement/products", {"conditions": f"id in ({','.join(map(str, o['productIds']))})", "fields": "cost,quantity"})
-                    for p in products:
-                        cost += float(p.get("cost") or 0.0) * float(p.get("quantity") or 1.0)
-                o["_calculated_cost"] = cost
-                DATA_STORE["orders"][str(o["id"])] = o
+                oid = str(o["id"])
+                existing = DATA_STORE["orders"].get(oid)
+                # Reuse cached cost when productIds unchanged — full catch-ups
+                # would otherwise hammer /procurement/products for every order.
+                if (
+                    existing
+                    and existing.get("_calculated_cost") is not None
+                    and existing.get("productIds") == o.get("productIds")
+                ):
+                    o["_calculated_cost"] = existing["_calculated_cost"]
+                else:
+                    cost = 0.0
+                    if o.get("productIds"):
+                        products = cw_get(
+                            "/procurement/products",
+                            {"conditions": f"id in ({','.join(map(str, o['productIds']))})", "fields": "cost,quantity"},
+                        )
+                        for p in products:
+                            cost += float(p.get("cost") or 0.0) * float(p.get("quantity") or 1.0)
+                    o["_calculated_cost"] = cost
+                DATA_STORE["orders"][oid] = o
 
             acts = cw_get("/sales/activities", {"conditions": f"lastUpdated >= [{query_since}]"})
-            for a in acts: DATA_STORE["activities"][str(a["id"])] = a
+            for a in acts:
+                DATA_STORE["activities"][str(a["id"])] = a
 
             log(f"This cycle fetched from CW: opps={len(opps)}, orders={len(orders)}, activities={len(acts)}")
 
-            DATA_STORE["last_sync"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            DATA_STORE["last_sync"] = advance_last_sync([opps, orders, acts])
+            DATA_STORE["force_full_sync"] = False
+            persist_store()
 
-            with open(TEMP_DATA_FILE, 'w') as f:
-                json.dump(DATA_STORE, f)
-            os.replace(TEMP_DATA_FILE, DATA_FILE)
-            
-            log(f"Harvest complete. Opps: {len(DATA_STORE['opportunities'])}, Orders: {len(DATA_STORE['orders'])}, Acts: {len(DATA_STORE['activities'])}")
+            log(f"Harvest complete. Opps: {len(DATA_STORE['opportunities'])}, Orders: {len(DATA_STORE['orders'])}, "
+                f"Acts: {len(DATA_STORE['activities'])}, last_sync={DATA_STORE['last_sync']}")
             _log_store_diagnostics()
 
         except Exception as e:
             log(f"!! Harvest error: {str(e)}")
             log(traceback.format_exc())
 
-        time.sleep(REFRESH_INTERVAL)
+        # Sleep, but wake early if /api/resync asks for an immediate catch-up.
+        _HARVEST_WAKE.wait(timeout=REFRESH_INTERVAL)
+        _HARVEST_WAKE.clear()
+
 
 harvester_thread = threading.Thread(target=harvest_data, daemon=True)
 harvester_thread.start()
@@ -309,10 +476,14 @@ def sales_stats():
         while temp_date <= until:
             key = temp_date.strftime(chart_bucket_format)
             if key not in daily_buckets:
-                # Set up Revenue and Profit tracking for the chart instead of Leads/Won
                 daily_buckets[key] = {"date": temp_date.strftime(chart_label_format), "revenue": 0.0, "profit": 0.0}
-            temp_date += timedelta(days=32 if days_range > 100 else 1)
-            if days_range > 100: temp_date = temp_date.replace(day=1)
+            if days_range > 100:
+                # Advance calendar month without skipping (timedelta(32)+day=1 can skip).
+                year = temp_date.year + (1 if temp_date.month == 12 else 0)
+                month = 1 if temp_date.month == 12 else temp_date.month + 1
+                temp_date = temp_date.replace(year=year, month=month, day=1)
+            else:
+                temp_date += timedelta(days=1)
 
         # Process orders to build the new Chart data
         for ord in recent_orders:
@@ -479,17 +650,25 @@ def probe_cw():
 
 @app.route("/api/resync", methods=["POST", "GET"])
 def force_resync():
-    """Wipe last_sync so the next harvester cycle does a full historical pull.
-    Use this to recover from a corrupted incremental cursor."""
-    DATA_STORE["last_sync"] = None
+    """Force the next harvester cycle to pull the full SYNC_DAYS_BACK window.
+
+    Clears the incremental cursor, sets force_full_sync, and wakes the
+    harvester immediately so the May–Sep-style gap gets filled without waiting
+    for REFRESH_INTERVAL."""
+    load_store_once()
+    # Keep last_sync so /api/sales-stats keeps serving during the catch-up.
+    DATA_STORE["force_full_sync"] = True
+    DATA_STORE["schema_version"] = STORE_SCHEMA_VERSION
     try:
-        with open(TEMP_DATA_FILE, "w") as f:
-            json.dump(DATA_STORE, f)
-        os.replace(TEMP_DATA_FILE, DATA_FILE)
+        persist_store()
     except Exception as e:
         log(f"resync persist warning: {e}")
-    log("[resync] last_sync cleared; next harvest cycle will pull SYNC_DAYS_BACK history.")
-    return jsonify({"ok": True, "message": "last_sync cleared; full re-harvest will occur on next cycle (within REFRESH_INTERVAL seconds)."})
+    _HARVEST_WAKE.set()
+    log(f"[resync] force_full_sync set; waking harvester for {SYNC_DAYS_BACK}-day catch-up.")
+    return jsonify({
+        "ok": True,
+        "message": f"Full {SYNC_DAYS_BACK}-day re-harvest started. Watch logs for 'Harvest complete' — may take several minutes.",
+    })
 
 
 @app.route("/api/inspect")
